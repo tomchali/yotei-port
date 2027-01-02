@@ -140,7 +140,7 @@ public partial class ControlsPage : Page
         {
             null => keyboard ? Tr("controls.hintKeys") : Tr("controls.hintPad"),
             _ when !keyboard && M.Pad == null => Tr("controls.hintConnect"),
-            _ when !keyboard && !M.Pad!.CanShake => Tr("controls.hintUnreadable"),
+            _ when !keyboard && !M.Pad!.CanRead => Tr("controls.hintUnreadable"),
             _ => Tr(keyboard ? "controls.waitKey" : "controls.waitButton", chips.First(c => c.Control.Id == waiting).Control.Action)
         };
         Hint.Classes.Set("waiting", waiting != null);

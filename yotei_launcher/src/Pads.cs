@@ -9,6 +9,9 @@ public sealed record PadState(string Name, int? Battery, bool Charging, bool Wir
     /// A DualSense has a name of its own, the others are only a kind.
     public string Title => Name switch { Xbox => Tr("pad.xbox"), Other => Tr("pad.other"), _ => Name };
     public string Power => Battery is { } battery ? Tr(Charging ? "pad.charging" : "pad.battery", battery) : "";
+    /// Some controllers can be read here without having rumble over their own reports.
+    public bool Readable { get; init; }
+    public bool CanRead => CanShake || Readable;
 }
 /// Sticks go from -1 to 1, down and right are positive.
 public sealed record PadInput(PadButtons Down, double LeftX, double LeftY, double RightX, double RightY, byte L2 = 0, byte R2 = 0)
@@ -194,28 +197,121 @@ public sealed class Pads : IDisposable
         return null;
     }
 
-    // ---- anything else ----
-    // Some keyboards and wheels also report as a game controller, so it only counts once a button was pressed. Its buttons have no known order.
+    // ---- anything else: DirectInput / legacy Windows joystick (joyGetPosEx) ----
+    // Some keyboards and wheels also report as a game controller, so it only counts once a button was pressed.
     int other = -1, filled; // filled: one bit for each place that had something at the last search. Asking an empty one takes 8 ms.
+    JoyCaps otherCaps; int otherCapsId = -1;
     (PadState, PadInput)? Other(bool search)
     {
         for (var i = 0; i < 4; i++)
         {
             if (!search && (filled & 1 << i) == 0) continue;
-            var joy = new Joy { size = Marshal.SizeOf<Joy>(), flags = 0x80 };
-            if (joyGetPosEx(i, ref joy) != 0) { filled &= ~(1 << i); if (other == i) other = -1; continue; }
+            var joy = new Joy { size = Marshal.SizeOf<Joy>(), flags = JoyAll };
+            if (joyGetPosEx(i, ref joy) != 0) { filled &= ~(1 << i); if (other == i) { other = -1; otherCapsId = -1; } continue; }
             filled |= 1 << i;
             if (other != i && joy.buttons == 0) continue;
             other = i;
-            return (new(PadState.Other, null, false, false, false, false), PadInput.Nothing);
+            if (otherCapsId != i)
+            {
+                otherCaps = new JoyCaps { name = new string('\0', 32), regKey = new string('\0', 32), oemVxD = new string('\0', 260) };
+                otherCapsId = joyGetDevCaps(i, ref otherCaps, Marshal.SizeOf<JoyCaps>()) == 0 ? i : -1;
+            }
+            var name = otherCapsId == i && !string.IsNullOrWhiteSpace(otherCaps.name) ? otherCaps.name.TrimEnd('\0') : PadState.Other;
+            return DInput.Decode(joy, otherCapsId == i ? otherCaps : default, name);
         }
         return null;
     }
 
     [StructLayout(LayoutKind.Sequential)] struct XState { public uint packet; public ushort buttons; public byte left, right; public short lx, ly, rx, ry; }
     [StructLayout(LayoutKind.Sequential)] struct Motors { public ushort low, high; }
-    [StructLayout(LayoutKind.Sequential)] struct Joy { public int size, flags, x, y, z, r, u, v, buttons, number, pov, a, b; }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Joy { public int size, flags, x, y, z, r, u, v, buttons, number, pov, a, b; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct JoyCaps
+    {
+        // Full JOYCAPSW (728 bytes on x64): joyGetDevCapsW only accepts sizeof(JOYCAPS) or sizeof(JOYCAPS2).
+        public ushort mid, pid;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name;
+        public int xmin, xmax, ymin, ymax, zmin, zmax, numButtons, periodMin, periodMax,
+            rmin, rmax, umin, umax, vmin, vmax, wCaps, maxAxes, numAxes, maxButtons;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string regKey;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string oemVxD;
+    }
+    const int JoyAll = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80; // X Y Z R U V POV buttons
     [DllImport("xinput1_4.dll")] static extern uint XInputGetState(uint slot, out XState state);
     [DllImport("xinput1_4.dll")] static extern uint XInputSetState(uint slot, ref Motors motors);
     [DllImport("winmm.dll")] static extern int joyGetPosEx(int id, ref Joy info);
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode, EntryPoint = "joyGetDevCapsW")] static extern int joyGetDevCaps(int id, ref JoyCaps caps, int size);
+}
+
+/// Reads DirectInput / legacy Windows joystick samples through joyGetPosEx.
+/// WinMM gives only numbered buttons and numbered axes, so known devices get a VID/PID table entry;
+/// everything else uses the common Xbox-style button order. Both are readable without rumble.
+static class DInput
+{
+    // Bit i of JOYINFOEX.dwButtons. Names are the emulator's own (see PAD_SOURCES in hostInput.cpp).
+    static readonly PadButtons[] Xbox =
+    [
+        PadButtons.South, PadButtons.East, PadButtons.West, PadButtons.North, PadButtons.LeftShoulder, PadButtons.RightShoulder,
+        PadButtons.Back, PadButtons.Start, PadButtons.LeftStick, PadButtons.RightStick, PadButtons.Guide,
+    ];
+    // 8BitDo Ultimate 2C in DInput mode, 2.4G dongle (0x301C) and USB cable (0x301D).
+    // Button order from SDL/GameControllerDB for GUID 03000000c82d00001c30000000000000, as Windows DirectInput reports it:
+    //   a:b0 b:b1 paddle1(L4):b2 x:b3 y:b4 paddle2(R4):b5 leftshoulder:b6 rightshoulder:b7
+    //   lefttrigger(L2):b8 righttrigger(R2):b9 back:b10 start:b11 guide:b12 leftstick:b13 rightstick:b14.
+    // The 2C has no rumble in DInput mode, so these are read but not shaken here.
+    static readonly PadButtons[] EightBitDo2C =
+    [
+        PadButtons.South, PadButtons.East, PadButtons.LeftPaddle1, PadButtons.West, PadButtons.North, PadButtons.RightPaddle1,
+        PadButtons.LeftShoulder, PadButtons.RightShoulder, PadButtons.LeftTrigger, PadButtons.RightTrigger,
+        PadButtons.Back, PadButtons.Start, PadButtons.Guide, PadButtons.LeftStick, PadButtons.RightStick,
+    ];
+
+    // A small table instead of one HID reader per controller: vid/pid -> button order. Add new devices here.
+    static PadButtons[]? Known(uint vendor, uint product) => (vendor, product) switch
+    {
+        (0x2DC8, 0x301C) => EightBitDo2C, // 8BitDo Ultimate 2C, 2.4G dongle in DInput mode
+        (0x2DC8, 0x301D) => EightBitDo2C, // 8BitDo Ultimate 2C, USB cable in DInput mode
+        _ => null,
+    };
+
+    /// Decodes one joyGetPosEx sample. caps is JOYCAPS (wCaps: HASZ=1, HASR=2, HASPOV=0x10; wMid/wPid identify the pad).
+    /// Axes are 0..65535 with centre ~32767; triggers Z/R are analog when present.
+    public static (PadState, PadInput) Decode(Pads.Joy joy, Pads.JoyCaps caps, string name)
+    {
+        var bits = Known(caps.mid, caps.pid) ?? Xbox;
+        var down = PadButtons.None;
+        for (var b = 0; b < Math.Min(32, bits.Length); b++)
+            if ((joy.buttons & (1 << b)) != 0) down |= bits[b];
+
+        static double N(int v) => Math.Round(Math.Clamp(v / 65535.0 * 2 - 1, -1, 1), 2);
+        // POV is in hundredths of a degree; JOY_POVCENTERED is 0xFFFF. Round to the nearest of 8 compass directions.
+        if ((caps.wCaps & 0x10) != 0 && (joy.pov & 0xFFFF) != 0xFFFF)
+        {
+            var sector = (((joy.pov % 36000) + 36000 + 2250) / 4500) % 8;
+            down |= sector switch
+            {
+                0 => PadButtons.DpadUp,
+                1 => PadButtons.DpadUp | PadButtons.DpadRight,
+                2 => PadButtons.DpadRight,
+                3 => PadButtons.DpadRight | PadButtons.DpadDown,
+                4 => PadButtons.DpadDown,
+                5 => PadButtons.DpadDown | PadButtons.DpadLeft,
+                6 => PadButtons.DpadLeft,
+                _ => PadButtons.DpadLeft | PadButtons.DpadUp,
+            };
+        }
+        // WinMM axis slots depend on the device's HID axes: with V present, R=Rz is the right trigger and U=Ry / V=Rx are the right stick.
+        // Without V (a 4-axis pad with buttons as triggers), U=Rx and R=Ry are the right stick, with no analog trigger axes.
+        var hasV = (caps.wCaps & 0x8) != 0;
+        var rx = hasV ? joy.v : (caps.wCaps & 0x4) != 0 ? joy.u : 0;
+        var ry = hasV ? joy.u : (caps.wCaps & 0x2) != 0 ? joy.r : 0;
+        var l2 = (caps.wCaps & 0x1) != 0 ? joy.z : 0;
+        var r2 = hasV && (caps.wCaps & 0x2) != 0 ? joy.r : 0;
+        if (l2 >= 32768) down |= PadButtons.LeftTrigger;
+        if (r2 >= 32768) down |= PadButtons.RightTrigger;
+
+        return (new PadState(name, null, false, false, false, false) { Readable = true },
+            new PadInput(down, N(joy.x), -N(joy.y), N(rx), -N(ry), (byte)Math.Clamp(l2 >> 8, 0, 255), (byte)Math.Clamp(r2 >> 8, 0, 255)));
+    }
 }
